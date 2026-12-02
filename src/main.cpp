@@ -97,6 +97,11 @@ namespace {
     constexpr int BTN_SIZE_PX = 64;
     constexpr int BTN_Y = 642;
 
+    // small button in the top-left corner that hides/shows the toolbar
+    constexpr int HIDE_X = 10;
+    constexpr int HIDE_Y = 10;
+    constexpr int HIDE_S = 64;
+
     int buttonX(int i) {
         int x = 16 + i * 72;
         if (i >= 8) x += 14;
@@ -136,6 +141,7 @@ namespace {
     uint32_t gVertEstimate = 0;
 
     bool gEraser = false;
+    bool gBarShown = true;
     int gColor = 2;
     int gSize = 1;
 
@@ -146,6 +152,7 @@ namespace {
     // touch state
     bool sTouching = false;
     bool sInBar = false;
+    bool sRing = false; // eraser cursor ring is shown
     int sLastX = 0, sLastY = 0;
     bool sComboPrev = false;
     bool sSuppress = false;
@@ -236,6 +243,10 @@ namespace {
         }
     };
 
+    int barTop() {
+        return gBarShown ? BAR_Y : 100000;
+    }
+
     bool isThick(uint8_t size) {
         return LINE_WIDTH[size] >= 8.0f;
     }
@@ -267,7 +278,7 @@ namespace {
         }
     }
 
-    void buildToolbar(Builder &b) {
+    void buildButtons(Builder &b) {
         b.rect(0, (float) BAR_Y, VW, VH - (float) BAR_Y, COL_BAR);
         for (int i = 0; i < NUM_BUTTONS; i++) {
             float bx = (float) buttonX(i), by = (float) BTN_Y;
@@ -309,6 +320,35 @@ namespace {
             } else if (i == BTN_EXIT) {
                 b.line(cx - 16, cy - 16, cx + 16, cy + 16, 8, COL_WHITE);
                 b.line(cx + 16, cy - 16, cx - 16, cy + 16, 8, COL_WHITE);
+            }
+        }
+    }
+
+    void buildToolbar(Builder &b) {
+        if (gBarShown) buildButtons(b);
+
+        // hide/show button (top-left): a little screen, with a bottom strip when the toolbar is visible
+        float hx = (float) HIDE_X, hy = (float) HIDE_Y, hs = (float) HIDE_S;
+        b.rect(hx - 2, hy - 2, hs + 4, hs + 4, Rgb{255, 255, 255});
+        b.rect(hx, hy, hs, hs, COL_BAR);
+        b.rect(hx + 14, hy + 16, 36, 32, COL_WHITE);
+        b.rect(hx + 18, hy + 20, 28, 24, COL_BAR);
+        if (gBarShown) b.rect(hx + 18, hy + 36, 28, 8, COL_WHITE);
+        else
+            b.rect(hx + 18, hy + 36, 28, 8, COL_BTN);
+
+        // eraser cursor ring
+        if (sRing && gEraser) {
+            float r = ERASER_RADIUS[gSize];
+            const int segs = 28;
+            for (int pass = 0; pass < 2; pass++) {
+                Rgb col = pass == 0 ? Rgb{0, 0, 0} : COL_WHITE;
+                float w = pass == 0 ? 6.0f : 2.5f;
+                for (int i = 0; i < segs; i++) {
+                    float a0 = (float) i * 6.2831853f / segs, a1 = (float) (i + 1) * 6.2831853f / segs;
+                    b.line((float) sLastX + std::cos(a0) * r, (float) sLastY + std::sin(a0) * r,
+                           (float) sLastX + std::cos(a1) * r, (float) sLastY + std::sin(a1) * r, w, col);
+                }
             }
         }
     }
@@ -357,9 +397,10 @@ namespace {
     void rebuildGeometry() {
         int next = (gCur + 1) % NUM_GEO;
         GeoBuf &g = gGeo[next];
-        Builder b{g.pos, g.col, g.colS, 0, gCap};
+        Builder b{g.pos, g.col, g.colS, 0, gCap > TOOLBAR_RESERVE ? gCap - TOOLBAR_RESERVE : 0};
         buildStrokes(b);
         gNS = b.n;
+        b.cap = gCap;
         buildToolbar(b);
         gNT = b.n - gNS;
         // keep triangles complete
@@ -380,39 +421,95 @@ namespace {
         gUndo.push_back(gStrokes);
     }
 
+    // Part of segment a->b that lies inside the circle (c, R), as parameters t0..t1 in [0,1].
+    bool circleSegment(float ax, float ay, float bx, float by, float cx, float cy, float R, float &t0, float &t1) {
+        float dx = bx - ax, dy = by - ay;
+        float fx = ax - cx, fy = ay - cy;
+        float A = dx * dx + dy * dy;
+        float C = fx * fx + fy * fy - R * R;
+        if (A < 1e-6f) {
+            if (C < 0.0f) {
+                t0 = 0.0f;
+                t1 = 1.0f;
+                return true;
+            }
+            return false;
+        }
+        float B = 2.0f * (fx * dx + fy * dy);
+        float disc = B * B - 4.0f * A * C;
+        if (disc <= 0.0f) return false;
+        float sq = std::sqrt(disc);
+        float u0 = (-B - sq) / (2.0f * A);
+        float u1 = (-B + sq) / (2.0f * A);
+        if (u1 <= 0.0f || u0 >= 1.0f) return false;
+        t0 = u0 < 0.0f ? 0.0f : u0;
+        t1 = u1 > 1.0f ? 1.0f : u1;
+        return true;
+    }
+
+    // Real eraser: cuts every stroke at the edge of the eraser circle, so exactly the part under
+    // the eraser disappears (instead of dropping whole segments).
     void eraseAt(float cx, float cy) {
-        float r = ERASER_RADIUS[gSize];
-        float r2 = r * r;
+        float baseR = ERASER_RADIUS[gSize];
         bool changed = false;
         std::vector<Stroke> out;
         out.reserve(gStrokes.size() + 4);
         for (auto &s : gStrokes) {
-            bool hit = false;
-            for (const auto &p : s.pts) {
+            // a stroke is painted up to half its width around the path, so cut a bit further out
+            float R = baseR + LINE_WIDTH[s.size] * 0.5f;
+            float R2 = R * R;
+            size_t n = s.pts.size();
+            auto inside = [&](const Pt &p) {
                 float dx = p.x - cx, dy = p.y - cy;
-                if (dx * dx + dy * dy < r2) {
-                    hit = true;
-                    break;
+                return dx * dx + dy * dy < R2;
+            };
+            if (n == 1) {
+                if (inside(s.pts[0])) changed = true;
+                else
+                    out.push_back(std::move(s));
+                continue;
+            }
+            std::vector<Stroke> pieces;
+            std::vector<Pt> piece;
+            bool any = false;
+            auto flush = [&]() {
+                if (!piece.empty()) {
+                    pieces.push_back(Stroke{s.color, s.size, std::move(piece)});
+                    piece.clear();
+                }
+            };
+            auto lerpPt = [&](const Pt &a, const Pt &b, float t) {
+                return Pt{(int16_t) std::lround(a.x + (b.x - a.x) * t), (int16_t) std::lround(a.y + (b.y - a.y) * t)};
+            };
+            if (!inside(s.pts[0])) piece.push_back(s.pts[0]);
+            else
+                any = true;
+            for (size_t i = 0; i + 1 < n; i++) {
+                const Pt a = s.pts[i], b = s.pts[i + 1];
+                float t0, t1;
+                if (!circleSegment(a.x, a.y, b.x, b.y, cx, cy, R, t0, t1)) {
+                    if (piece.empty()) piece.push_back(a);
+                    piece.push_back(b);
+                    continue;
+                }
+                any = true;
+                if (t0 > 0.0f) {
+                    if (piece.empty()) piece.push_back(a);
+                    piece.push_back(lerpPt(a, b, t0));
+                }
+                flush();
+                if (t1 < 1.0f) {
+                    piece.push_back(lerpPt(a, b, t1));
+                    piece.push_back(b);
                 }
             }
-            if (!hit) {
+            flush();
+            if (!any) {
                 out.push_back(std::move(s));
                 continue;
             }
             changed = true;
-            Stroke piece{s.color, s.size, {}};
-            for (const auto &p : s.pts) {
-                float dx = p.x - cx, dy = p.y - cy;
-                if (dx * dx + dy * dy < r2) {
-                    if (!piece.pts.empty()) {
-                        out.push_back(std::move(piece));
-                        piece = Stroke{s.color, s.size, {}};
-                    }
-                } else {
-                    piece.pts.push_back(p);
-                }
-            }
-            if (!piece.pts.empty()) out.push_back(std::move(piece));
+            for (auto &p : pieces) out.push_back(std::move(p));
         }
         if (changed) {
             gStrokes = std::move(out);
@@ -437,6 +534,8 @@ namespace {
         sLastX = x;
         sLastY = y;
         if (gEraser) {
+            sRing = true;
+            gDirty = true;
             eraseAt((float) x, (float) y);
         } else {
             Stroke s{(uint8_t) gColor, (uint8_t) gSize, {}};
@@ -456,6 +555,7 @@ namespace {
             }
             sLastX = x;
             sLastY = y;
+            gDirty = true;
         } else {
             if (gStrokes.empty()) return;
             float minDist = LINE_WIDTH[gSize] / 4.0f;
@@ -505,6 +605,10 @@ namespace {
 
     void handleTouch(bool touched, int x, int y) {
         if (!touched) {
+            if (sRing) {
+                sRing = false;
+                gDirty = true;
+            }
             sTouching = false;
             sInBar = false;
             return;
@@ -515,14 +619,18 @@ namespace {
         if (y > (int) VH - 1) y = (int) VH - 1;
         if (!sTouching) {
             sTouching = true;
-            if (y >= BAR_Y) {
+            if (x < HIDE_X + HIDE_S + 8 && y < HIDE_Y + HIDE_S + 8) {
+                sInBar = true;
+                gBarShown = !gBarShown;
+                gDirty = true;
+            } else if (y >= barTop()) {
                 sInBar = true;
                 barPress(x);
             } else {
                 sInBar = false;
                 beginGesture(x, y);
             }
-        } else if (!sInBar && y < BAR_Y) {
+        } else if (!sInBar && y < barTop()) {
             moveGesture(x, y);
         }
     }
@@ -720,6 +828,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
             }
             sTouching = false;
             sInBar = false;
+            sRing = false;
         }
         sComboPrev = combo;
 
