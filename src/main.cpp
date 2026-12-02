@@ -41,7 +41,7 @@
 
 WUPS_PLUGIN_NAME("DrawiiU");
 WUPS_PLUGIN_DESCRIPTION("Draw on the GamePad (and optionally the TV) on top of any game. L + D-Pad Down + R3 toggles drawing mode.");
-WUPS_PLUGIN_VERSION("v0.1.2");
+WUPS_PLUGIN_VERSION("v0.2.0");
 WUPS_PLUGIN_AUTHOR("katsperino");
 WUPS_PLUGIN_LICENSE("GPL-3.0-or-later");
 
@@ -181,6 +181,7 @@ namespace {
     constexpr int RING_SEGS = 48;
     float gRCos[RING_SEGS + 1];
     float gRSin[RING_SEGS + 1];
+    float gTvScale = 1.0f, gTvOx = 0.0f, gTvOy = 0.0f; // TV drawing area: scale and offset (fraction of the screen)
     bool gTest = false; // calibration pattern (ZL while drawing)
     bool sZlPrev = false;
 
@@ -707,7 +708,13 @@ static void drawOverlayInto(GX2ColorBuffer *cb, GX2ScanTarget target) {
     GX2SetDefaultState();
 
     GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
-    GX2SetViewport(0.0f, 0.0f, (float) cb->surface.width, (float) cb->surface.height, 0.0f, 1.0f);
+    {
+        float W = (float) cb->surface.width, H = (float) cb->surface.height;
+        float sc = tv ? gTvScale : 1.0f;
+        float ox = tv ? gTvOx : 0.0f, oy = tv ? gTvOy : 0.0f;
+        float vw = W * sc, vh = H * sc;
+        GX2SetViewport((W - vw) * 0.5f + ox * W, (H - vh) * 0.5f + oy * H, vw, vh, 0.0f, 1.0f);
+    }
     GX2SetScissor(0, 0, cb->surface.width, cb->surface.height);
 
     GX2SetDepthOnlyControl(FALSE, FALSE, GX2_COMPARE_FUNC_NEVER);
@@ -809,6 +816,26 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
             gDirty = true;
         }
         sZlPrev = zl;
+        if (gActive.load() && (hold & VPAD_BUTTON_ZR)) {
+            // adjust the TV drawing area: D-pad moves, X bigger, Y smaller, A resets
+            const float mv = 0.0015f, sz = 0.002f;
+            if (hold & VPAD_BUTTON_LEFT) gTvOx -= mv;
+            if (hold & VPAD_BUTTON_RIGHT) gTvOx += mv;
+            if (hold & VPAD_BUTTON_UP) gTvOy -= mv;
+            if (hold & VPAD_BUTTON_DOWN) gTvOy += mv;
+            if (hold & VPAD_BUTTON_X) gTvScale += sz;
+            if (hold & VPAD_BUTTON_Y) gTvScale -= sz;
+            if (hold & VPAD_BUTTON_A) {
+                gTvScale = 1.0f;
+                gTvOx = gTvOy = 0.0f;
+            }
+            if (gTvScale < 0.5f) gTvScale = 0.5f;
+            if (gTvScale > 1.5f) gTvScale = 1.5f;
+            if (gTvOx < -0.5f) gTvOx = -0.5f;
+            if (gTvOx > 0.5f) gTvOx = 0.5f;
+            if (gTvOy < -0.5f) gTvOy = -0.5f;
+            if (gTvOy > 0.5f) gTvOy = 0.5f;
+        }
         bool active = gActive.load();
         if (!active && !sSuppress) return result;
 
@@ -882,6 +909,8 @@ ON_APPLICATION_ENDS() {
         gStrokes.clear();
         gUndo.clear();
         gTest = false;
+        gTvScale = 1.0f;
+        gTvOx = gTvOy = 0.0f;
         gVertEstimate = 0;
         gDirty = true;
         sTouching = false;
