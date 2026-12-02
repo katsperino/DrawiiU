@@ -41,7 +41,7 @@
 
 WUPS_PLUGIN_NAME("DrawiiU");
 WUPS_PLUGIN_DESCRIPTION("Draw on the GamePad (and optionally the TV) on top of any game. L + D-Pad Down + R3 toggles drawing mode.");
-WUPS_PLUGIN_VERSION("v0.1.0");
+WUPS_PLUGIN_VERSION("v0.1.1");
 WUPS_PLUGIN_AUTHOR("katsperino");
 WUPS_PLUGIN_LICENSE("GPL-3.0-or-later");
 
@@ -140,6 +140,7 @@ namespace {
     int gSize = 1;
 
     std::atomic<bool> gActive{false};
+    std::atomic<bool> gShow{false}; // keep showing the drawing after leaving drawing mode
     std::atomic<bool> gMirror{false};
     bool gDirty = true;
 
@@ -323,6 +324,7 @@ namespace {
     }
 
     void buildToolbar(Builder &b) {
+        if (!gActive.load()) return; // outside drawing mode only the drawing itself stays visible
         if (gBarShown) buildButtons(b);
 
         // hide/show button (top-left): a little screen, with a bottom strip when the toolbar is visible
@@ -593,7 +595,7 @@ namespace {
     }
 
     bool overlayWanted(GX2ScanTarget t) {
-        if (!gActive.load()) return false;
+        if (!gActive.load() && !gShow.load()) return false;
         if (isTV(t) && !gMirror.load()) return false;
         return true;
     }
@@ -742,8 +744,10 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
             if (gActive.load()) {
                 gActive.store(false);
                 sSuppress = true;
+                gDirty = true;
             } else if (gGfxReady) {
                 gActive.store(true);
+                gShow.store(true);
                 sSuppress = true;
                 gDirty = true;
             }
@@ -821,6 +825,7 @@ ON_APPLICATION_START() {
 
 ON_APPLICATION_ENDS() {
     gActive.store(false);
+    gShow.store(false);
     {
         Lock l;
         gStrokes.clear();
