@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "canvas.h"
 #include "shaders/ColorShader.h"
 
 WUPS_PLUGIN_NAME("DrawiiU");
@@ -73,8 +74,10 @@ namespace {
             {150, 70, 220},  // purple
     };
 
-    constexpr float LINE_WIDTH[3] = {4.0f, 10.0f, 24.0f};
-    constexpr float ERASER_RADIUS[3] = {16.0f, 36.0f, 72.0f};
+    using canvas::ERASER_RADIUS;
+    using canvas::LINE_WIDTH;
+    using canvas::Pt;
+    using canvas::Stroke;
 
     constexpr int NUM_BUTTONS = 16;
     enum Button {
@@ -127,15 +130,6 @@ namespace {
         }
     };
 
-    struct Pt {
-        int16_t x, y;
-    };
-    struct Stroke {
-        uint8_t color;
-        uint8_t size;
-        std::vector<Pt> pts;
-    };
-
     std::vector<Stroke> gStrokes;
     std::vector<std::vector<Stroke>> gUndo;
     uint32_t gVertEstimate = 0;
@@ -181,9 +175,15 @@ namespace {
 
     uint8_t gLin[256];
     bool gLinInit = false;
+    float gCos[DISC_SEGMENTS + 1];
+    float gSin[DISC_SEGMENTS + 1];
 
     void initLin() {
         if (gLinInit) return;
+        for (uint32_t i = 0; i <= DISC_SEGMENTS; i++) {
+            gCos[i] = std::cos((float) i * 6.2831853f / (float) DISC_SEGMENTS);
+            gSin[i] = std::sin((float) i * 6.2831853f / (float) DISC_SEGMENTS);
+        }
         for (int i = 0; i < 256; i++) {
             float c = i / 255.0f;
             float l = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
@@ -228,9 +228,7 @@ namespace {
         }
         void disc(float cx, float cy, float r, Rgb col) {
             for (uint32_t i = 0; i < DISC_SEGMENTS; i++) {
-                float a0 = (float) i * 6.2831853f / (float) DISC_SEGMENTS;
-                float a1 = (float) (i + 1) * 6.2831853f / (float) DISC_SEGMENTS;
-                tri(cx, cy, cx + std::cos(a0) * r, cy + std::sin(a0) * r, cx + std::cos(a1) * r, cy + std::sin(a1) * r, col);
+                tri(cx, cy, cx + gCos[i] * r, cy + gSin[i] * r, cx + gCos[i + 1] * r, cy + gSin[i + 1] * r, col);
             }
         }
         void line(float x0, float y0, float x1, float y1, float width, Rgb col) {
@@ -421,98 +419,9 @@ namespace {
         gUndo.push_back(gStrokes);
     }
 
-    // Part of segment a->b that lies inside the circle (c, R), as parameters t0..t1 in [0,1].
-    bool circleSegment(float ax, float ay, float bx, float by, float cx, float cy, float R, float &t0, float &t1) {
-        float dx = bx - ax, dy = by - ay;
-        float fx = ax - cx, fy = ay - cy;
-        float A = dx * dx + dy * dy;
-        float C = fx * fx + fy * fy - R * R;
-        if (A < 1e-6f) {
-            if (C < 0.0f) {
-                t0 = 0.0f;
-                t1 = 1.0f;
-                return true;
-            }
-            return false;
-        }
-        float B = 2.0f * (fx * dx + fy * dy);
-        float disc = B * B - 4.0f * A * C;
-        if (disc <= 0.0f) return false;
-        float sq = std::sqrt(disc);
-        float u0 = (-B - sq) / (2.0f * A);
-        float u1 = (-B + sq) / (2.0f * A);
-        if (u1 <= 0.0f || u0 >= 1.0f) return false;
-        t0 = u0 < 0.0f ? 0.0f : u0;
-        t1 = u1 > 1.0f ? 1.0f : u1;
-        return true;
-    }
-
-    // Real eraser: cuts every stroke at the edge of the eraser circle, so exactly the part under
-    // the eraser disappears (instead of dropping whole segments).
+    // Real eraser: cuts every stroke at the edge of the eraser circle (see canvas.h).
     void eraseAt(float cx, float cy) {
-        float baseR = ERASER_RADIUS[gSize];
-        bool changed = false;
-        std::vector<Stroke> out;
-        out.reserve(gStrokes.size() + 4);
-        for (auto &s : gStrokes) {
-            // a stroke is painted up to half its width around the path, so cut a bit further out
-            float R = baseR + LINE_WIDTH[s.size] * 0.5f;
-            float R2 = R * R;
-            size_t n = s.pts.size();
-            auto inside = [&](const Pt &p) {
-                float dx = p.x - cx, dy = p.y - cy;
-                return dx * dx + dy * dy < R2;
-            };
-            if (n == 1) {
-                if (inside(s.pts[0])) changed = true;
-                else
-                    out.push_back(std::move(s));
-                continue;
-            }
-            std::vector<Stroke> pieces;
-            std::vector<Pt> piece;
-            bool any = false;
-            auto flush = [&]() {
-                if (!piece.empty()) {
-                    pieces.push_back(Stroke{s.color, s.size, std::move(piece)});
-                    piece.clear();
-                }
-            };
-            auto lerpPt = [&](const Pt &a, const Pt &b, float t) {
-                return Pt{(int16_t) std::lround(a.x + (b.x - a.x) * t), (int16_t) std::lround(a.y + (b.y - a.y) * t)};
-            };
-            if (!inside(s.pts[0])) piece.push_back(s.pts[0]);
-            else
-                any = true;
-            for (size_t i = 0; i + 1 < n; i++) {
-                const Pt a = s.pts[i], b = s.pts[i + 1];
-                float t0, t1;
-                if (!circleSegment(a.x, a.y, b.x, b.y, cx, cy, R, t0, t1)) {
-                    if (piece.empty()) piece.push_back(a);
-                    piece.push_back(b);
-                    continue;
-                }
-                any = true;
-                if (t0 > 0.0f) {
-                    if (piece.empty()) piece.push_back(a);
-                    piece.push_back(lerpPt(a, b, t0));
-                }
-                flush();
-                if (t1 < 1.0f) {
-                    piece.push_back(lerpPt(a, b, t1));
-                    piece.push_back(b);
-                }
-            }
-            flush();
-            if (!any) {
-                out.push_back(std::move(s));
-                continue;
-            }
-            changed = true;
-            for (auto &p : pieces) out.push_back(std::move(p));
-        }
-        if (changed) {
-            gStrokes = std::move(out);
+        if (canvas::eraseCircle(gStrokes, cx, cy, ERASER_RADIUS[gSize])) {
             recount();
             gDirty = true;
         }
@@ -523,7 +432,7 @@ namespace {
         uint32_t after = costOf(s.pts.size() + 1, s.size);
         uint32_t limit = gCap > TOOLBAR_RESERVE ? gCap - TOOLBAR_RESERVE : 0;
         if (gVertEstimate + (after - before) > limit) return false;
-        s.pts.push_back(Pt{(int16_t) x, (int16_t) y});
+        s.add(Pt{(int16_t) x, (int16_t) y});
         gVertEstimate += after - before;
         gDirty = true;
         return true;
@@ -538,7 +447,9 @@ namespace {
             gDirty = true;
             eraseAt((float) x, (float) y);
         } else {
-            Stroke s{(uint8_t) gColor, (uint8_t) gSize, {}};
+            Stroke s;
+            s.color = (uint8_t) gColor;
+            s.size = (uint8_t) gSize;
             gStrokes.push_back(std::move(s));
             if (!addPoint(gStrokes.back(), x, y)) gStrokes.pop_back();
         }
@@ -549,6 +460,7 @@ namespace {
             float dx = (float) (x - sLastX), dy = (float) (y - sLastY);
             float dist = std::sqrt(dx * dx + dy * dy);
             float step = ERASER_RADIUS[gSize] * 0.5f;
+            if (dist / step > 24.0f) step = dist / 24.0f; // bound the work per sample
             int steps = (int) (dist / step) + 1;
             for (int i = 1; i <= steps; i++) {
                 eraseAt((float) sLastX + dx * i / steps, (float) sLastY + dy * i / steps);
@@ -815,7 +727,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
     // combo detection uses the newest sample
     uint32_t hold = buffers[0].hold;
     bool combo = (hold & COMBO_MASK) == COMBO_MASK;
-    {
+    try {
         Lock l;
         if (combo && !sComboPrev) {
             if (gActive.load()) {
@@ -851,6 +763,12 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
             }
         }
         for (int32_t i = 0; i < result; i++) blankSample(buffers[i]);
+    } catch (...) {
+        // e.g. out of memory: leave drawing mode instead of taking the game down
+        gActive.store(false);
+        sTouching = false;
+        sInBar = false;
+        sRing = false;
     }
     return result;
 }
