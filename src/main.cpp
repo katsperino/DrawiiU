@@ -41,7 +41,7 @@
 
 WUPS_PLUGIN_NAME("DrawiiU");
 WUPS_PLUGIN_DESCRIPTION("Draw on the GamePad (and optionally the TV) on top of any game. L + D-Pad Down + R3 toggles drawing mode.");
-WUPS_PLUGIN_VERSION("v0.1.1");
+WUPS_PLUGIN_VERSION("v0.1.2");
 WUPS_PLUGIN_AUTHOR("katsperino");
 WUPS_PLUGIN_LICENSE("GPL-3.0-or-later");
 
@@ -178,12 +178,21 @@ namespace {
     bool gLinInit = false;
     float gCos[DISC_SEGMENTS + 1];
     float gSin[DISC_SEGMENTS + 1];
+    constexpr int RING_SEGS = 48;
+    float gRCos[RING_SEGS + 1];
+    float gRSin[RING_SEGS + 1];
+    bool gTest = false; // calibration pattern (ZL while drawing)
+    bool sZlPrev = false;
 
     void initLin() {
         if (gLinInit) return;
         for (uint32_t i = 0; i <= DISC_SEGMENTS; i++) {
             gCos[i] = std::cos((float) i * 6.2831853f / (float) DISC_SEGMENTS);
             gSin[i] = std::sin((float) i * 6.2831853f / (float) DISC_SEGMENTS);
+        }
+        for (int i = 0; i <= RING_SEGS; i++) {
+            gRCos[i] = std::cos((float) i * 6.2831853f / (float) RING_SEGS);
+            gRSin[i] = std::sin((float) i * 6.2831853f / (float) RING_SEGS);
         }
         for (int i = 0; i < 256; i++) {
             float c = i / 255.0f;
@@ -262,7 +271,43 @@ namespace {
         for (const auto &s : gStrokes) gVertEstimate += costOf(s.pts.size(), s.size);
     }
 
+    void buildTest(Builder &b) {
+        const Rgb red{255, 40, 40}, yel{255, 220, 0}, grn{40, 220, 60}, blu{60, 120, 255}, wht{255, 255, 255}, blk{0, 0, 0};
+        // frame at the very edge of the 1280x720 canvas
+        b.line(0, 3, VW, 3, 6, red);
+        b.line(0, VH - 3, VW, VH - 3, 6, red);
+        b.line(3, 0, 3, VH, 6, red);
+        b.line(VW - 3, 0, VW - 3, VH, 6, red);
+        // diagonals and centre cross
+        b.line(0, 0, VW, VH, 2, yel);
+        b.line(VW, 0, 0, VH, 2, yel);
+        b.line(VW * 0.5f, 0, VW * 0.5f, VH, 3, wht);
+        b.line(0, VH * 0.5f, VW, VH * 0.5f, 3, wht);
+        // circle in the middle (should look round, 300 px across)
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < RING_SEGS; i++) {
+                b.line(VW * 0.5f + gRCos[i] * 150, VH * 0.5f + gRSin[i] * 150,
+                       VW * 0.5f + gRCos[i + 1] * 150, VH * 0.5f + gRSin[i + 1] * 150, pass == 0 ? 8.0f : 3.0f, pass == 0 ? blk : grn);
+            }
+        }
+        // ticks every 10 % on all four edges, longer at 50 %
+        for (int i = 1; i < 10; i++) {
+            float len = (i == 5) ? 60.0f : 30.0f;
+            float x = VW * (float) i / 10.0f, y = VH * (float) i / 10.0f;
+            b.line(x, 0, x, len, 4, blu);
+            b.line(x, VH, x, VH - len, 4, blu);
+            b.line(0, y, len, y, 4, blu);
+            b.line(VW, y, VW - len, y, 4, blu);
+        }
+        // corner markers: different colour per corner so you can tell which one is cut off
+        b.disc(18, 18, 14, red);
+        b.disc(VW - 18, 18, 14, grn);
+        b.disc(18, VH - 18, 14, blu);
+        b.disc(VW - 18, VH - 18, 14, yel);
+    }
+
     void buildStrokes(Builder &b) {
+        if (gTest) buildTest(b);
         for (const auto &s : gStrokes) {
             if (s.pts.empty()) continue;
             Rgb col = PALETTE[s.color];
@@ -758,6 +803,12 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
         sComboPrev = combo;
 
         if (sSuppress && (hold & COMBO_MASK) == 0) sSuppress = false;
+        bool zl = (hold & VPAD_BUTTON_ZL) != 0;
+        if (zl && !sZlPrev && gActive.load()) {
+            gTest = !gTest;
+            gDirty = true;
+        }
+        sZlPrev = zl;
         bool active = gActive.load();
         if (!active && !sSuppress) return result;
 
@@ -830,6 +881,7 @@ ON_APPLICATION_ENDS() {
         Lock l;
         gStrokes.clear();
         gUndo.clear();
+        gTest = false;
         gVertEstimate = 0;
         gDirty = true;
         sTouching = false;
