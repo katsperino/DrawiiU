@@ -338,14 +338,13 @@ namespace {
         // eraser cursor ring
         if (sRing && gEraser) {
             float r = ERASER_RADIUS[gSize];
-            const int segs = 28;
+            const uint32_t segs = DISC_SEGMENTS;
             for (int pass = 0; pass < 2; pass++) {
                 Rgb col = pass == 0 ? Rgb{0, 0, 0} : COL_WHITE;
                 float w = pass == 0 ? 6.0f : 2.5f;
-                for (int i = 0; i < segs; i++) {
-                    float a0 = (float) i * 6.2831853f / segs, a1 = (float) (i + 1) * 6.2831853f / segs;
-                    b.line((float) sLastX + std::cos(a0) * r, (float) sLastY + std::sin(a0) * r,
-                           (float) sLastX + std::cos(a1) * r, (float) sLastY + std::sin(a1) * r, w, col);
+                for (uint32_t i = 0; i < segs; i++) {
+                    b.line((float) sLastX + gCos[i] * r, (float) sLastY + gSin[i] * r,
+                           (float) sLastX + gCos[i + 1] * r, (float) sLastY + gSin[i + 1] * r, w, col);
                 }
             }
         }
@@ -415,12 +414,21 @@ namespace {
     // ---------------------------------------------------------------------------------
 
     void pushUndo() {
-        if (gUndo.size() >= 15) gUndo.erase(gUndo.begin());
+        if (gUndo.size() >= 10) gUndo.erase(gUndo.begin());
+        for (;;) {
+            size_t pts = gStrokes.size() * 8;
+            for (const auto &u : gUndo) for (const auto &st : u) pts += st.pts.size() + 8;
+            if (pts < 400000 || gUndo.empty()) break;
+            gUndo.erase(gUndo.begin());
+        }
         gUndo.push_back(gStrokes);
     }
 
     // Real eraser: cuts every stroke at the edge of the eraser circle (see canvas.h).
+    int sEraseBudget = 0;
     void eraseAt(float cx, float cy) {
+        if (sEraseBudget <= 0) return;
+        sEraseBudget--;
         if (canvas::eraseCircle(gStrokes, cx, cy, ERASER_RADIUS[gSize])) {
             recount();
             gDirty = true;
@@ -460,7 +468,7 @@ namespace {
             float dx = (float) (x - sLastX), dy = (float) (y - sLastY);
             float dist = std::sqrt(dx * dx + dy * dy);
             float step = ERASER_RADIUS[gSize] * 0.5f;
-            if (dist / step > 24.0f) step = dist / 24.0f; // bound the work per sample
+            if (dist / step > 6.0f) step = dist / 6.0f; // bound the work per sample
             int steps = (int) (dist / step) + 1;
             for (int i = 1; i <= steps; i++) {
                 eraseAt((float) sLastX + dx * i / steps, (float) sLastY + dy * i / steps);
@@ -729,6 +737,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
     bool combo = (hold & COMBO_MASK) == COMBO_MASK;
     try {
         Lock l;
+        sEraseBudget = 24;
         if (combo && !sComboPrev) {
             if (gActive.load()) {
                 gActive.store(false);

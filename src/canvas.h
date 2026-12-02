@@ -108,12 +108,14 @@ namespace canvas {
         piece.color = s.color;
         piece.size = s.size;
         auto flush = [&]() {
-            if (!piece.pts.empty()) {
+            // drop empty or degenerate pieces (a single point, or all points identical)
+            bool keep = piece.pts.size() >= 2 && (piece.minx != piece.maxx || piece.miny != piece.maxy);
+            if (keep) {
                 pieces.push_back(std::move(piece));
-                piece = Stroke();
-                piece.color = s.color;
-                piece.size = s.size;
             }
+            piece = Stroke();
+            piece.color = s.color;
+            piece.size = s.size;
         };
         if (!inside(s.pts[0])) piece.add(s.pts[0]);
         for (size_t i = 0; i + 1 < n; i++) {
